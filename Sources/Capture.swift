@@ -4,7 +4,10 @@ import QuartzCore
 
 /// Abre la capturadora USB (video + audio) y entrega cada fotograma al renderer sin colas intermedias.
 final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    // Video y audio van en sesiones separadas: un cambio de audio (p. ej. conectar audífonos
+    // Bluetooth) nunca detiene la imagen.
     private let session = AVCaptureSession()
+    private let audioSession = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "ps5view.session")
     private let videoQueue = DispatchQueue(label: "ps5view.video", qos: .userInteractive)
     private let renderer: Renderer
@@ -13,6 +16,10 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
     private var volume: Float = 1.0
     /// FPS pedidos a la capturadora (30 o 60). Solo se toca en sessionQueue.
     private var targetFps: Double = 30
+    /// IDs de los dispositivos en uso (solo sessionQueue), para ignorar los que no son nuestros.
+    private var videoUID: String?
+    private var audioUID: String?
+    private var lastRestart = 0.0
     // Se escriben en la cola de sesión y se leen desde el overlay: protegidos con un lock.
     private let infoLock = NSLock()
     private var _deviceName = "-", _audioName = "-", _formatInfo = "-"
@@ -26,13 +33,40 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
         self.stats = stats
         super.init()
         let nc = NotificationCenter.default
-        nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] _ in self?.restart() }
-        nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] _ in self?.restart() }
+        nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] n in
+            self?.deviceChanged(n.object as? AVCaptureDevice, connected: true)
+        }
+        nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] n in
+            self?.deviceChanged(n.object as? AVCaptureDevice, connected: false)
+        }
+        nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] n in
+            NSLog("PS5View: error de captura de video: \(String(describing: n.userInfo))")
+            self?.sessionQueue.async { self?.configureVideo() }
+        }
+        nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: audioSession, queue: nil) { [weak self] _ in
+            self?.sessionQueue.async { self?.configureAudio() }
+        }
+        // Si cambia la salida de audio del sistema (audífonos Bluetooth, parlantes), se rehace solo el audio.
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, sessionQueue) { [weak self] _, _ in
+            self?.configureAudio()
+        }
+        // Vigilante: si la imagen se detiene más de 3 s con la capturadora conectada, se reinicia el video.
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        timer.schedule(deadline: .now() + 5, repeating: 1)
+        timer.setEventHandler { [weak self] in self?.watchdog() }
+        timer.resume()
+        watchdogTimer = timer
     }
+    private var watchdogTimer: DispatchSourceTimer?
 
     func start() {
         AVCaptureDevice.requestAccess(for: .video) { _ in
-            AVCaptureDevice.requestAccess(for: .audio) { _ in self.restart() }
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                self.sessionQueue.async { self.configureVideo(); self.configureAudio() }
+            }
         }
     }
 
@@ -41,11 +75,26 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
     }
 
     func setTargetFps(_ fps: Double) {
-        sessionQueue.async { self.targetFps = fps; self.configure() }
+        sessionQueue.async { self.targetFps = fps; self.configureVideo() }
     }
 
-    private func restart() {
-        sessionQueue.async { self.configure() }
+    /// Solo reacciona a dispositivos que nos importan: la capturadora y su audio.
+    private func deviceChanged(_ device: AVCaptureDevice?, connected: Bool) {
+        sessionQueue.async {
+            guard let device else { return }
+            if device.hasMediaType(.video) {
+                if connected ? self.videoUID == nil : device.uniqueID == self.videoUID { self.configureVideo() }
+            } else if device.hasMediaType(.audio) {
+                if connected ? self.audioUID == nil : device.uniqueID == self.audioUID { self.configureAudio() }
+            }
+        }
+    }
+
+    private func watchdog() {
+        let now = CACurrentMediaTime()
+        guard videoUID != nil, now - stats.peek().lastFrame > 3, now - lastRestart > 5 else { return }
+        NSLog("PS5View: sin fotogramas, reiniciando la captura")
+        configureVideo()
     }
 
     private static func findVideoDevice() -> AVCaptureDevice? {
@@ -81,13 +130,13 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
         return best.map { ($0.0, $0.1) }
     }
 
-
-    private func configure() {
+    private func configureVideo() {
+        lastRestart = CACurrentMediaTime()
         if session.isRunning { session.stopRunning() }
         session.beginConfiguration()
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
-        audioOutput = nil
+        videoUID = nil
 
         guard let device = Self.findVideoDevice(), let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
@@ -97,6 +146,7 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
         }
         session.addInput(input)
         deviceName = device.localizedName
+        videoUID = device.uniqueID
 
         let out = AVCaptureVideoDataOutput()
         out.alwaysDiscardsLateVideoFrames = true
@@ -106,17 +156,6 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
         ]
         out.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(out) { session.addOutput(out) }
-
-        if let audioDevice = Self.findAudioDevice(), let ain = try? AVCaptureDeviceInput(device: audioDevice),
-           session.canAddInput(ain) {
-            session.addInput(ain)
-            let preview = AVCaptureAudioPreviewOutput()
-            preview.volume = volume
-            if session.canAddOutput(preview) { session.addOutput(preview); audioOutput = preview }
-            audioName = audioDevice.localizedName
-        } else {
-            audioName = "sin audio"
-        }
 
         // En macOS el formato elegido se mantiene si el dispositivo sigue bloqueado al arrancar la sesión.
         var locked = false
@@ -133,7 +172,32 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @un
         let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         let fps = 1.0 / device.activeVideoMinFrameDuration.seconds
         formatInfo = "\(dims.width)x\(dims.height) @ \(Int(fps.rounded())) fps"
-        NSLog("PS5View: \(deviceName) \(formatInfo), audio: \(audioName)")
+        NSLog("PS5View: \(deviceName) \(formatInfo)")
+    }
+
+    /// Audio de la capturadora hacia la salida actual del sistema (parlantes o audífonos).
+    private func configureAudio() {
+        if audioSession.isRunning { audioSession.stopRunning() }
+        audioSession.beginConfiguration()
+        audioSession.inputs.forEach { audioSession.removeInput($0) }
+        audioSession.outputs.forEach { audioSession.removeOutput($0) }
+        audioOutput = nil
+        audioUID = nil
+
+        guard let device = Self.findAudioDevice(), let input = try? AVCaptureDeviceInput(device: device),
+              audioSession.canAddInput(input) else {
+            audioName = "sin audio"
+            audioSession.commitConfiguration()
+            return
+        }
+        audioSession.addInput(input)
+        let preview = AVCaptureAudioPreviewOutput()
+        preview.volume = volume
+        if audioSession.canAddOutput(preview) { audioSession.addOutput(preview); audioOutput = preview }
+        audioSession.commitConfiguration()
+        audioSession.startRunning()
+        audioUID = device.uniqueID
+        audioName = device.localizedName
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
